@@ -14,7 +14,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleDisplayName</key><string>PrinterCam Wallpaper</string>
 <key>CFBundleIdentifier</key><string>ai.verlee.printercam-wallpaper</string>
 <key>CFBundleExecutable</key><string>PrinterCamWallpaper</string>
-<key>CFBundleVersion</key><string>2</string><key>CFBundleShortVersionString</key><string>1.1</string>
+<key>CFBundleVersion</key><string>3</string><key>CFBundleShortVersionString</key><string>1.2</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>

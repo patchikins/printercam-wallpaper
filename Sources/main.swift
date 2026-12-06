@@ -11,6 +11,8 @@ func plog(_ s: String) {
     else { try? Data(line.utf8).write(to: logURL) }
 }
 
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).map { "v\($0)" } ?? ""
+
 // MARK: - Settings
 enum Settings {
     static let d = UserDefaults.standard
@@ -144,12 +146,18 @@ final class WallpaperWindow: NSWindow {
         imageView.imageScaling = Settings.fill ? .scaleAxesIndependently : .scaleProportionallyUpOrDown
         imageView.wantsLayer = true
         root.addSubview(imageView)
-        label.font = .systemFont(ofSize: 20, weight: .medium); label.textColor = NSColor(white: 1, alpha: 0.85)
-        label.maximumNumberOfLines = 4; label.lineBreakMode = .byWordWrapping; label.cell?.wraps = true
-        label.frame = NSRect(x: 40, y: 40, width: min(screen.frame.width - 80, 900), height: 110)
-        label.stringValue = "PrinterCam Wallpaper: connecting to your printer…"
+        label.font = .systemFont(ofSize: 26, weight: .semibold); label.textColor = .white; label.alignment = .center
+        label.maximumNumberOfLines = 6; label.lineBreakMode = .byWordWrapping; label.cell?.wraps = true
+        let w = min(screen.frame.width - 120, 1000)
+        label.frame = NSRect(x: (screen.frame.width - w) / 2, y: screen.frame.height / 2 - 110, width: w, height: 220)
+        label.drawsBackground = true; label.backgroundColor = NSColor(white: 0.12, alpha: 1)
+        label.stringValue = "🖨️ PrinterCam Wallpaper \(appVersion)\nConnecting to your printer…"
         root.addSubview(label)
         contentView = root
+    }
+    func snapshot(_ path: String) {
+        guard let v = contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep); try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
     func show(_ img: NSImage) {
         if Settings.fill {
@@ -157,7 +165,7 @@ final class WallpaperWindow: NSWindow {
             imageView.imageScaling = .scaleAxesIndependently
             imageView.image = img.aspectFilled(to: frame.size)
         } else { imageView.imageScaling = .scaleProportionallyUpOrDown; imageView.image = img }
-        label.stringValue = ""
+        label.stringValue = ""; label.isHidden = true
         if let path = ProcessInfo.processInfo.environment["PCW_SNAPSHOT"], let v = contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
             v.cacheDisplay(in: v.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
@@ -203,9 +211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(buildWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         cam.onFrame = { [weak self] img in DispatchQueue.main.async { self?.windows.forEach { $0.show(img) }; self?.statusLine.title = "Live — \(Settings.host)" } }
         cam.onStatus = { [weak self] s in DispatchQueue.main.async {
-            self?.statusLine.title = String(s.prefix(70))
+            self?.statusLine.title = String(s.prefix(70)); if let sp = ProcessInfo.processInfo.environment["PCW_STATUS_SNAPSHOT"] { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.windows.first?.snapshot(sp) } }
             let shown = s == "Connected" ? "Connected — waiting for the first picture…" : s
-            self?.windows.forEach { if $0.imageView.image == nil || s != "Connected" { $0.label.stringValue = "Printer camera: \(shown)" } } } }
+            self?.windows.forEach { if $0.imageView.image == nil || s != "Connected" { $0.label.isHidden = false; $0.label.stringValue = "🖨️ PrinterCam Wallpaper \(appVersion)\n\(shown)" } } } }
         if Settings.accessCode.isEmpty { settings() } else { cam.start() }
     }
     @objc func buildWindows() {
