@@ -3,13 +3,21 @@ import AppKit
 import Network
 import Security
 
+// MARK: - Logging (~/Library/Logs/PrinterCamWallpaper.log)
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PrinterCamWallpaper.log")
+func plog(_ s: String) {
+    let line = "\(Date()) \(s)\n"
+    if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+    else { try? Data(line.utf8).write(to: logURL) }
+}
+
 // MARK: - Settings
 enum Settings {
     static let d = UserDefaults.standard
     static var host: String { get { d.string(forKey: "host") ?? "192.168.1.102" } set { d.set(newValue, forKey: "host") } }
     static var fill: Bool { get { d.object(forKey: "fill") as? Bool ?? true } set { d.set(newValue, forKey: "fill") } }
     static var accessCode: String {
-        get { Keychain.read() ?? "" }
+        get { ProcessInfo.processInfo.environment["PCW_CODE"] ?? Keychain.read() ?? "" }
         set { Keychain.write(newValue) }
     }
 }
@@ -39,14 +47,17 @@ final class BambuCamera {
     private var running = false
     private var buffer = Data()
     private var lastFrame = Date()
+    private var frames = 0
 
-    func start() { q.async { self.running = true; self.connect() } }
+    func start() { q.async { self.running = true; self.gotAnyFrame = false; self.connect(); self.hint() } }
     func stop() { q.async { self.running = false; self.conn?.cancel(); self.conn = nil } }
 
     private func connect() {
         guard running else { return }
         let code = Settings.accessCode
-        guard !code.isEmpty else { onStatus?("Set the printer access code in the menu bar"); return }
+        guard !code.isEmpty else { onStatus?("Set the printer access code in the menu bar"); plog("no access code"); return }
+        plog("connecting to \(Settings.host):6000")
+        onStatus?("Connecting to printer at \(Settings.host)…")
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, done in done(true) }, q) // printer uses a self-signed cert
         let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
@@ -54,6 +65,7 @@ final class BambuCamera {
         conn = c; buffer = Data()
         c.stateUpdateHandler = { [weak self] st in
             guard let self else { return }
+            plog("state: \(st)")
             switch st {
             case .ready:
                 self.onStatus?("Connected"); self.sendAuth(code); self.lastFrame = Date(); self.readLoop(); self.watchdog()
@@ -68,6 +80,14 @@ final class BambuCamera {
     private func retry() {
         conn?.cancel(); conn = nil
         q.asyncAfter(deadline: .now() + 5) { [weak self] in self?.connect() }
+    }
+    private var gotAnyFrame = false
+    private func hint() {
+        q.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.running, !self.gotAnyFrame else { return }
+            self.onStatus?("No picture yet. Check: 1) this Mac is on the same Wi-Fi as the printer  2) System Settings > Privacy & Security > Local Network > PrinterCam Wallpaper is ON  3) the access code is right (menu bar printer icon > Printer settings)")
+            plog("no frames after 12s")
+        }
     }
     private func watchdog() {
         q.asyncAfter(deadline: .now() + 10) { [weak self] in
@@ -86,8 +106,11 @@ final class BambuCamera {
     private func readLoop() {
         conn?.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, err in
             guard let self else { return }
-            if let data { self.buffer.append(data); self.parse() }
-            if err != nil || done { self.onStatus?("Stream ended — reconnecting"); self.retry(); return }
+            if let data { if self.frames == 0 { plog("recv \(data.count) bytes") }; self.buffer.append(data); self.parse() }
+            if err != nil || done {
+                plog("stream ended err=\(String(describing: err)) frames=\(self.frames)")
+                self.onStatus?(self.frames == 0 ? "The printer closed the connection — check the access code (menu bar printer icon > Printer settings)" : "Stream ended — reconnecting")
+                self.retry(); return }
             self.readLoop()
         }
     }
@@ -99,7 +122,9 @@ final class BambuCamera {
             let jpeg = buffer.subdata(in: 16..<(16 + size))
             buffer.removeSubrange(0..<(16 + size))
             lastFrame = Date()
-            if let img = NSImage(data: jpeg) { onFrame?(img) }
+            frames += 1; gotAnyFrame = true
+            if frames <= 3 || frames % 50 == 0 { plog("frame \(frames) bytes \(jpeg.count)") }
+            if let img = NSImage(data: jpeg) { onFrame?(img) } else { plog("frame decode failed") }
         }
     }
 }
@@ -119,8 +144,10 @@ final class WallpaperWindow: NSWindow {
         imageView.imageScaling = Settings.fill ? .scaleAxesIndependently : .scaleProportionallyUpOrDown
         imageView.wantsLayer = true
         root.addSubview(imageView)
-        label.font = .systemFont(ofSize: 18, weight: .medium); label.textColor = NSColor(white: 1, alpha: 0.75)
-        label.frame = NSRect(x: 30, y: 30, width: screen.frame.width - 60, height: 28)
+        label.font = .systemFont(ofSize: 20, weight: .medium); label.textColor = NSColor(white: 1, alpha: 0.85)
+        label.maximumNumberOfLines = 4; label.lineBreakMode = .byWordWrapping; label.cell?.wraps = true
+        label.frame = NSRect(x: 40, y: 40, width: min(screen.frame.width - 80, 900), height: 110)
+        label.stringValue = "PrinterCam Wallpaper: connecting to your printer…"
         root.addSubview(label)
         contentView = root
     }
@@ -131,6 +158,11 @@ final class WallpaperWindow: NSWindow {
             imageView.image = img.aspectFilled(to: frame.size)
         } else { imageView.imageScaling = .scaleProportionallyUpOrDown; imageView.image = img }
         label.stringValue = ""
+        if let path = ProcessInfo.processInfo.environment["PCW_SNAPSHOT"], let v = contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            if let tiff = imageView.image?.tiffRepresentation { try? tiff.write(to: URL(fileURLWithPath: path + ".img.tiff")) }
+        }
     }
 }
 extension NSImage {
@@ -163,13 +195,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem.target = self; m.addItem(toggleItem)
         fillItem.target = self; fillItem.state = Settings.fill ? .on : .off; m.addItem(fillItem)
         let set = NSMenuItem(title: "Printer settings…", action: #selector(settings), keyEquivalent: ","); set.target = self; m.addItem(set)
+        let lg = NSMenuItem(title: "Open log", action: #selector(openLog), keyEquivalent: ""); lg.target = self; m.addItem(lg)
         m.addItem(.separator())
         let q = NSMenuItem(title: "Quit PrinterCam Wallpaper", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); m.addItem(q)
         status.menu = m
         buildWindows()
         NotificationCenter.default.addObserver(self, selector: #selector(buildWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         cam.onFrame = { [weak self] img in DispatchQueue.main.async { self?.windows.forEach { $0.show(img) }; self?.statusLine.title = "Live — \(Settings.host)" } }
-        cam.onStatus = { [weak self] s in DispatchQueue.main.async { self?.statusLine.title = s; if s != "Connected" { self?.windows.forEach { $0.label.stringValue = "Printer camera: \(s)" } } } }
+        cam.onStatus = { [weak self] s in DispatchQueue.main.async {
+            self?.statusLine.title = String(s.prefix(70))
+            let shown = s == "Connected" ? "Connected — waiting for the first picture…" : s
+            self?.windows.forEach { if $0.imageView.image == nil || s != "Connected" { $0.label.stringValue = "Printer camera: \(shown)" } } } }
         if Settings.accessCode.isEmpty { settings() } else { cam.start() }
     }
     @objc func buildWindows() {
@@ -181,6 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if running { cam.start(); windows.forEach { $0.orderBack(nil) }; toggleItem.title = "Pause" }
         else { cam.stop(); windows.forEach { $0.orderOut(nil) }; toggleItem.title = "Resume"; statusLine.title = "Paused (normal wallpaper showing)" }
     }
+    @objc func openLog() { NSWorkspace.shared.open(logURL) }
     @objc func toggleFill() { Settings.fill.toggle(); fillItem.state = Settings.fill ? .on : .off }
     @objc func settings() {
         NSApp.activate(ignoringOtherApps: true)
